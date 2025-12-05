@@ -1,0 +1,366 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <title>Three.js 粒子交互 - Canvas扫描版</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #000; }
+        
+        /* 视频容器 */
+        #video-wrapper {
+            position: absolute;
+            top: 10px;
+            left: 10px;
+            width: 240px;
+            height: 180px;
+            z-index: 10;
+            border: 2px solid #333;
+            background: #000;
+        }
+        
+        /* 原始视频（隐藏，但MediaPipe需要读取） */
+        #input-video {
+            display: none; 
+        }
+
+        /* 用于绘制骨架的Canvas */
+        #output-canvas {
+            width: 100%;
+            height: 100%;
+            transform: scaleX(-1); /* 镜像翻转 */
+        }
+
+        #status-info {
+            position: absolute;
+            top: 200px;
+            left: 10px;
+            color: #0f0;
+            font-family: monospace;
+            background: rgba(0,0,0,0.7);
+            padding: 10px;
+            pointer-events: none;
+            user-select: none;
+        }
+    </style>
+    
+    <!-- Three.js -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    
+    <!-- MediaPipe (核心AI库) -->
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+</head>
+<body>
+
+    <!-- 视频与骨架反馈区域 -->
+    <div id="video-wrapper">
+        <video id="input-video"></video>
+        <canvas id="output-canvas" width="320" height="240"></canvas>
+    </div>
+
+    <!-- 状态显示 -->
+    <div id="status-info">
+        AI模型状态: 加载中...<br>
+        当前手势: 无<br>
+        双手距离: N/A
+    </div>
+
+<script>
+    // ==========================================
+    // 1. 粒子系统核心 (Canvas 扫描技术)
+    // ==========================================
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 1, 3000);
+    camera.position.z = 800;
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    document.body.appendChild(renderer.domElement);
+
+    const PARTICLE_COUNT = 15000; // 粒子总数
+    const particlesGeometry = new THREE.BufferGeometry();
+    const positions = new Float32Array(PARTICLE_COUNT * 3);
+    const colors = new Float32Array(PARTICLE_COUNT * 3);
+    const targetPositions = new Float32Array(PARTICLE_COUNT * 3); // 目标位置
+    
+    // 初始化粒子
+    for(let i=0; i<PARTICLE_COUNT; i++) {
+        positions[i*3] = (Math.random()-0.5)*2000;
+        positions[i*3+1] = (Math.random()-0.5)*2000;
+        positions[i*3+2] = (Math.random()-0.5)*2000;
+        
+        colors[i*3] = 0.2;
+        colors[i*3+1] = 0.8;
+        colors[i*3+2] = 1.0;
+        
+        // 默认目标设为当前位置，防止突然瞬移
+        targetPositions[i*3] = positions[i*3];
+        targetPositions[i*3+1] = positions[i*3+1];
+        targetPositions[i*3+2] = positions[i*3+2];
+    }
+    
+    particlesGeometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    particlesGeometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    
+    const material = new THREE.PointsMaterial({
+        size: 5,
+        vertexColors: true,
+        blending: THREE.AdditiveBlending,
+        transparent: true,
+        opacity: 0.8
+    });
+    
+    const particleSystem = new THREE.Points(particlesGeometry, material);
+    scene.add(particleSystem);
+
+    // --- 核心：通过 2D Canvas 生成文字坐标 ---
+    // 这个函数不需要下载任何字体文件，直接用系统的字体
+    function generateTextPositions(text) {
+        // 1. 创建一个临时的 2D Canvas
+        const canvas = document.createElement('canvas');
+        const ctx = canvas.getContext('2d');
+        const width = 400; // 画布越小，采样越快，粒子越密集
+        const height = 200;
+        canvas.width = width;
+        canvas.height = height;
+
+        // 2. 绘制黑色背景，白色文字
+        ctx.fillStyle = '#000000';
+        ctx.fillRect(0, 0, width, height);
+        
+        ctx.fillStyle = '#ffffff';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        
+        // 自动调整字体大小
+        const fontSize = text.length > 5 ? 60 : 100;
+        ctx.font = `bold ${fontSize}px "Microsoft YaHei", sans-serif`; 
+        ctx.fillText(text, width/2, height/2);
+
+        // 3. 读取像素数据
+        const imageData = ctx.getImageData(0, 0, width, height).data;
+        
+        const validPoints = [];
+        // 4. 扫描所有像素，找到白色的点
+        for (let y = 0; y < height; y += 2) { // step=2 减少采样密度
+            for (let x = 0; x < width; x += 2) {
+                const index = (y * width + x) * 4;
+                const r = imageData[index];
+                
+                // 如果像素够亮，认为它是文字的一部分
+                if (r > 128) {
+                    // 将 2D 坐标转换到 3D 空间，并居中
+                    validPoints.push({
+                        x: (x - width / 2) * 6, // 乘系数放大
+                        y: -(y - height / 2) * 6, // Y轴反转
+                        z: 0
+                    });
+                }
+            }
+        }
+        
+        return validPoints;
+    }
+
+    // 状态管理
+    let currentMode = 'CHAOS'; 
+    let dispersion = 0; // 扩散程度
+
+    function updateParticlesTarget(modeStr) {
+        if (currentMode === modeStr) return; // 没变化就不重算
+        currentMode = modeStr;
+        
+        console.log("切换模式:", modeStr);
+
+        let points = [];
+        if (modeStr === 'TEXT_1') points = generateTextPositions("Hello");
+        else if (modeStr === 'TEXT_2') points = generateTextPositions("我是ZX");
+        else if (modeStr === 'TEXT_3') points = generateTextPositions("你好 世界");
+        
+        // 分配目标位置
+        for(let i=0; i<PARTICLE_COUNT; i++) {
+            const i3 = i * 3;
+            if (modeStr === 'CHAOS' || points.length === 0) {
+                // 混乱模式：球形随机
+                const r = 500;
+                const theta = Math.random() * Math.PI * 2;
+                const phi = Math.acos(2 * Math.random() - 1);
+                targetPositions[i3] = r * Math.sin(phi) * Math.cos(theta);
+                targetPositions[i3+1] = r * Math.sin(phi) * Math.sin(theta);
+                targetPositions[i3+2] = r * Math.cos(phi);
+            } else {
+                // 文字模式：随机取一个文字点
+                const p = points[Math.floor(Math.random() * points.length)];
+                targetPositions[i3] = p.x;
+                targetPositions[i3+1] = p.y;
+                targetPositions[i3+2] = p.z; // 文字是扁的
+            }
+        }
+    }
+
+    // ==========================================
+    // 2. MediaPipe 手势识别
+    // ==========================================
+    const videoElement = document.getElementById('input-video');
+    const canvasElement = document.getElementById('output-canvas');
+    const canvasCtx = canvasElement.getContext('2d');
+    const statusDiv = document.getElementById('status-info');
+
+    function onResults(results) {
+        // 更新状态文字
+        statusDiv.innerHTML = "AI模型状态: 运行中<br>";
+
+        // 清空绘制层
+        canvasCtx.save();
+        canvasCtx.clearRect(0, 0, canvasElement.width, canvasElement.height);
+        canvasCtx.drawImage(results.image, 0, 0, canvasElement.width, canvasElement.height);
+
+        let detectedGesture = 0;
+        let handDist = 0;
+
+        if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+            
+            // --- A. 绘制骨架 (调试关键) ---
+            for (const landmarks of results.multiHandLandmarks) {
+                drawConnectors(canvasCtx, landmarks, HAND_CONNECTIONS, {color: '#00FF00', lineWidth: 2});
+                drawLandmarks(canvasCtx, landmarks, {color: '#FF0000', lineWidth: 1});
+            }
+
+            // --- B. 手势判断逻辑 ---
+            const lm = results.multiHandLandmarks[0];
+            
+            // 判断手指伸直：指尖(Tip) 的 Y 是否小于 指关节(PIP) 的 Y
+            // 注意：Canvas坐标系 Y 向下增大，所以伸直时 Tip Y < PIP Y
+            const isIndexUp = lm[8].y < lm[6].y;
+            const isMiddleUp = lm[12].y < lm[10].y;
+            const isRingUp = lm[16].y < lm[14].y;
+            const isPinkyUp = lm[20].y < lm[18].y;
+
+            // 简单计数
+            let fingers = 0;
+            if(isIndexUp) fingers++;
+            if(isMiddleUp) fingers++;
+            if(isRingUp) fingers++;
+            if(isPinkyUp) fingers++;
+
+            // 逻辑映射
+            if (fingers === 1) detectedGesture = 1;
+            else if (fingers === 2) detectedGesture = 2;
+            else if (fingers >= 3) detectedGesture = 3;
+
+            // --- C. 双手距离检测 ---
+            if (results.multiHandLandmarks.length === 2) {
+                const h1 = results.multiHandLandmarks[0][9]; // 手掌中心
+                const h2 = results.multiHandLandmarks[1][9];
+                const dist = Math.sqrt(Math.pow(h1.x - h2.x, 2) + Math.pow(h1.y - h2.y, 2));
+                
+                // 距离通常在 0.2 ~ 0.8 之间
+                // 映射到扩散因子: 距离越大，dispersion 越大
+                dispersion = (dist - 0.2) * 500; 
+                if (dispersion < 0) dispersion = 0;
+                
+                statusDiv.innerHTML += `双手距离: ${dist.toFixed(2)}`;
+            } else {
+                dispersion = dispersion * 0.9; // 缓动归零
+                statusDiv.innerHTML += `双手距离: 单手/无手`;
+            }
+
+        } else {
+            statusDiv.innerHTML += `未检测到手`;
+            dispersion = dispersion * 0.9;
+        }
+
+        statusDiv.innerHTML += `<br>识别手势: ${detectedGesture || "无"}`;
+
+        // --- D. 触发文字变换 ---
+        if (detectedGesture === 1) updateParticlesTarget('TEXT_1');
+        else if (detectedGesture === 2) updateParticlesTarget('TEXT_2');
+        else if (detectedGesture === 3) updateParticlesTarget('TEXT_3');
+        else if (results.multiHandLandmarks.length === 0) updateParticlesTarget('CHAOS');
+        // 如果有手但不是123，保持当前文字或做其他处理，这里保持当前
+        
+        canvasCtx.restore();
+    }
+
+    // 初始化 MediaPipe
+    const hands = new Hands({locateFile: (file) => {
+        return `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`;
+    }});
+    hands.setOptions({
+        maxNumHands: 2,
+        modelComplexity: 1,
+        minDetectionConfidence: 0.5,
+        minTrackingConfidence: 0.5
+    });
+    hands.onResults(onResults);
+
+    // 启动摄像头
+    const cameraUtils = new Camera(videoElement, {
+        onFrame: async () => {
+            await hands.send({image: videoElement});
+        },
+        width: 320,
+        height: 240
+    });
+    cameraUtils.start()
+        .then(() => console.log("摄像头启动成功"))
+        .catch(err => {
+            console.error(err);
+            statusDiv.innerHTML = "错误：摄像头无法启动 " + err;
+        });
+
+    // ==========================================
+    // 3. 动画循环
+    // ==========================================
+    function animate() {
+        requestAnimationFrame(animate);
+
+        const pos = particleSystem.geometry.attributes.position.array;
+        
+        for (let i = 0; i < PARTICLE_COUNT; i++) {
+            const i3 = i * 3;
+            
+            // 基础目标
+            let tx = targetPositions[i3];
+            let ty = targetPositions[i3+1];
+            let tz = targetPositions[i3+2];
+            
+            // 添加扩散效果 (基于 random 方向 * 扩散因子)
+            // 利用简单的哈希或现有位置制造随机方向
+            const randomDirX = (i % 100 - 50) / 50; 
+            const randomDirY = (i % 50 - 25) / 25;
+            
+            tx += randomDirX * dispersion;
+            ty += randomDirY * dispersion;
+            tz += randomDirX * randomDirY * dispersion; // Z轴也炸开
+
+            // 缓动动画 (Lerp)
+            pos[i3]   += (tx - pos[i3]) * 0.1;
+            pos[i3+1] += (ty - pos[i3+1]) * 0.1;
+            pos[i3+2] += (tz - pos[i3+2]) * 0.1;
+        }
+        
+        particleSystem.geometry.attributes.position.needsUpdate = true;
+        
+        // 慢速自转
+        particleSystem.rotation.y += 0.002;
+        
+        renderer.render(scene, camera);
+    }
+    
+    // 初始进入混乱模式
+    updateParticlesTarget('CHAOS');
+    animate();
+
+    // 窗口调整
+    window.addEventListener('resize', () => {
+        camera.aspect = window.innerWidth / window.innerHeight;
+        camera.updateProjectionMatrix();
+        renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+
+</script>
+</body>
+</html>
